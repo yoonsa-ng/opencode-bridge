@@ -25,7 +25,7 @@ token, stdio supported).
 - `ping` → connector probe
 
 OpenCode auth is HTTP Basic (`opencode` + `OPENCODE_SERVICE_PASSWORD`) against
-`OPENCODE_BASE_URL`. Missing env vars fail loudly at startup — that's intended.
+`OPENCODE_BASE_URL`. Missing env vars fail loudly at startup. That is intended.
 
 ## Quick start (dev, this machine)
 
