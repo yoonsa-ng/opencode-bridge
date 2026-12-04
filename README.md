@@ -1,0 +1,57 @@
+# opencode-bridge
+
+Thin MCP bridge to an OpenCode instance. Follows a standard FastMCP layout
+(bearer-token middleware with constant-time compare, refuses HTTP without a
+token, stdio supported).
+
+## Tools
+
+- `list_sessions(limit)` → `GET /api/session`
+- `read_messages(session_id, limit)` → `GET /api/session/{id}/message`
+- `read_message(session_id, message_id, max_chars=50000)` → same fetch, one message in full
+- `send_prompt(session_id, text, agent="plan")` → `POST /api/session/{id}/prompt`,
+  waits up to 600s via `POST /experimental/session/{id}/wait`, returns the
+  final assistant message text
+- `create_session(title)` → `POST /api/session`
+- `interrupt(session_id)` → `POST /api/session/{id}/interrupt`
+- `ping` → connector probe
+
+OpenCode auth is HTTP Basic (`opencode` + `OPENCODE_SERVICE_PASSWORD`) against
+`OPENCODE_BASE_URL`. Missing env vars fail loudly at startup — that's intended.
+
+## Quick start (dev, this machine)
+
+```sh
+pip install -e .
+cp .env.example .env  # fill in values yourself; never commit
+python -m opencode_bridge --transport stdio
+BRIDGE_AUTH_TOKEN=test-token OPENCODE_BASE_URL=https://... OPENCODE_SERVICE_PASSWORD=... \
+  python -m opencode_bridge --transport http --host 127.0.0.1 --port 8000
+curl http://127.0.0.1:8000/health
+```
+
+Raw OpenCode check (uses env creds only):
+
+```powershell
+$pair = "opencode:$env:OPENCODE_SERVICE_PASSWORD"
+$b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($pair))
+Invoke-RestMethod -Uri "$env:OPENCODE_BASE_URL/api/session?limit=5&order=desc" `
+  -Headers @{Authorization="Basic $b64"}
+```
+
+## Deployment
+
+Run the bridge on any always-on host with network access to the OpenCode
+instance it fronts:
+
+- Start it under your process supervisor with the working directory set to
+  the checkout.
+- Keep secrets out of the repo: store the OpenCode service password in an OS
+  keychain or secret store and inject it as `OPENCODE_SERVICE_PASSWORD` at
+  launch; keep `BRIDGE_AUTH_TOKEN` in a chmod-600 env file read at startup.
+- Expose the bridge over HTTPS through any tunnel or reverse proxy. The HTTP
+  transport binds to loopback only and requires the bearer token on every
+  `/mcp` request. Set `BRIDGE_PUBLIC_HOST` / `BRIDGE_PUBLIC_ORIGIN` when the
+  public hostname differs from loopback.
+- The code reads plain env vars only and assumes nothing about the env file
+  path or the working directory.
