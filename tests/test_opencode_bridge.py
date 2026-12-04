@@ -1,9 +1,15 @@
 """Tests: config loud-fail, auth header shape, extraction, validation. No network, no secrets."""
 
+import asyncio
 import base64
 import sys
 
 sys.path.insert(0, "src")
+
+
+def _run(coro):
+    """Drive an async tool wrapper to completion (stdlib only, no plugin)."""
+    return asyncio.run(coro)
 
 from opencode_bridge import config as cfg
 from opencode_bridge.opencode_client import (
@@ -113,7 +119,7 @@ def test_read_message_unknown_id_errors_loudly(monkeypatch):
         "api_get",
         lambda path, params=None: {"data": _sample_thread(), "cursor": {}},
     )
-    out = srv.read_message("ses_1", "msg_missing")
+    out = _run(srv.read_message("ses_1", "msg_missing"))
     assert "# status: error" in out
     assert "msg_missing" in out
 
@@ -217,7 +223,7 @@ def test_read_messages_serves_fresh_cache_without_live_call(monkeypatch):
         raise AssertionError("live fetch must not happen for a fresh snapshot")
 
     monkeypatch.setattr(srv, "api_get", boom)
-    out = srv.read_messages("ses_1", 50)
+    out = _run(srv.read_messages("ses_1", 50))
     assert "cached body" in out
     assert "# cache: fresh" in out
 
@@ -244,7 +250,7 @@ def test_read_messages_falls_back_to_cache_on_timeout(monkeypatch):
         raise httpx.TimeoutException("timed out")
 
     monkeypatch.setattr(srv, "api_get", timeout)
-    out = srv.read_messages("ses_1", 50)
+    out = _run(srv.read_messages("ses_1", 50))
     assert "stale body" in out
     assert "# cache: stale fallback" in out
 
@@ -262,7 +268,7 @@ def test_read_messages_auth_error_stays_loud(monkeypatch):
         raise RuntimeError("OpenCode API: unauthorized (401). Check OPENCODE_SERVICE_PASSWORD.")
 
     monkeypatch.setattr(srv, "api_get", denied)
-    out = srv.read_messages("ses_9", 50)
+    out = _run(srv.read_messages("ses_9", 50))
     assert "# status: error" in out
     assert "401" in out
 
@@ -282,7 +288,7 @@ def test_read_messages_live_path_stores_snapshot(monkeypatch):
         "cursor": {},
     }
     monkeypatch.setattr(srv, "api_get", lambda path, params=None: payload)
-    out = srv.read_messages("ses_1", 50)
+    out = _run(srv.read_messages("ses_1", 50))
     assert "live body" in out
     assert "# cache:" not in out
     snap = cache.snapshot_for("ses_1")
@@ -295,13 +301,77 @@ def test_pending_results_tool_answers_from_cache(monkeypatch):
 
     cache = _seeded_cache()
     monkeypatch.setattr(watch_module, "get_cache", lambda: cache)
-    out = srv.pending_results("")
+    out = _run(srv.pending_results(""))
     assert "ses_a" in out and "msg_1" in out and "# next_token:" in out
     token = [l for l in out.splitlines() if l.startswith("# next_token:")][0].split(":", 1)[1].strip()
-    assert "(nothing new)" in srv.pending_results(token)
+    assert "(nothing new)" in _run(srv.pending_results(token))
 
 
 def test_payload_items_shapes():
     assert payload_items({"data": [{"a": 1}, "x"]}) == [{"a": 1}]
     assert payload_items([{"a": 1}]) == [{"a": 1}]
     assert payload_items({}) == []
+
+
+def test_registered_tools_are_async_wrappers():
+    import asyncio
+
+    import opencode_bridge.server as srv
+
+    for name in (
+        "ping",
+        "list_sessions",
+        "read_messages",
+        "read_message",
+        "pending_results",
+        "create_session",
+        "interrupt",
+        "send_prompt",
+    ):
+        assert asyncio.iscoroutinefunction(getattr(srv, name)), name
+
+
+def test_wrapper_signatures_and_docstrings_match_sync_impls():
+    import inspect
+
+    import opencode_bridge.server as srv
+
+    pairs = [
+        (srv.ping, srv._ping_sync),
+        (srv.list_sessions, srv._list_sessions_sync),
+        (srv.read_messages, srv._read_messages_sync),
+        (srv.read_message, srv._read_message_sync),
+        (srv.pending_results, srv._pending_results_sync),
+        (srv.create_session, srv._create_session_sync),
+        (srv.interrupt, srv._interrupt_sync),
+        (srv.send_prompt, srv._send_prompt_sync),
+    ]
+    for wrapper, impl in pairs:
+        assert str(inspect.signature(wrapper)) == str(inspect.signature(impl))
+        assert wrapper.__doc__ == impl.__doc__
+
+
+def test_slow_send_prompt_does_not_block_ping(monkeypatch):
+    import time
+
+    import opencode_bridge.server as srv
+
+    def slow(**kwargs):
+        time.sleep(2)
+        return "# slow done"
+
+    monkeypatch.setattr(srv, "_send_prompt_sync", slow)
+
+    async def main():
+        t0 = time.monotonic()
+        send_task = asyncio.create_task(srv.send_prompt(session_id="s", text="t"))
+        await asyncio.sleep(0.2)
+        pong = await srv.ping()
+        fast_dt = time.monotonic() - t0
+        out = await send_task
+        return pong, fast_dt, out
+
+    pong, fast_dt, out = _run(main())
+    assert "# pong" in pong
+    assert fast_dt < 2.0
+    assert out == "# slow done"

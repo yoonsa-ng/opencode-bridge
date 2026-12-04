@@ -16,11 +16,13 @@ OPENCODE_SERVICE_PASSWORD) against OPENCODE_BASE_URL.
 
 from __future__ import annotations
 
+import functools
 import hmac
 import logging
 import os
 from typing import Annotated
 
+import anyio
 import httpx
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
@@ -91,8 +93,13 @@ def _tool_error(source: str, e: Exception) -> str:
 # ---------------------------------------------------------------- tools ---
 
 
-@mcp.tool()
-def ping() -> str:
+# ------------------------------------------------- sync implementations ---
+# Blocking OpenCode calls live here. Each is wrapped by an async @mcp.tool()
+# below that delegates via anyio.to_thread, so a long send_prompt wait never
+# starves the other tools.
+
+
+def _ping_sync() -> str:
     """Probe: proves the connector reaches THIS server. No auth data."""
     from datetime import datetime, timezone
 
@@ -100,8 +107,7 @@ def ping() -> str:
     return f"# pong\n# server: opencode-bridge\n# time: {now}\n"
 
 
-@mcp.tool()
-def list_sessions(
+def _list_sessions_sync(
     limit: Annotated[int, Field(ge=1, le=200, description="Max sessions to return")] = 50,
 ) -> str:
     """List OpenCode sessions, newest first."""
@@ -121,8 +127,7 @@ def list_sessions(
         return _tool_error("list_sessions", e)
 
 
-@mcp.tool()
-def read_messages(
+def _read_messages_sync(
     session_id: Annotated[str, Field(description="OpenCode session ID (ses_...)")],
     limit: Annotated[int, Field(ge=1, le=200, description="Max messages to return")] = 50,
 ) -> str:
@@ -167,8 +172,7 @@ def read_messages(
     return format_messages(payload, limit)
 
 
-@mcp.tool()
-def read_message(
+def _read_message_sync(
     session_id: Annotated[str, Field(description="OpenCode session ID (ses_...)")],
     message_id: Annotated[str, Field(description="Message ID to fetch in full")],
     max_chars: Annotated[int, Field(ge=1, le=200000, description="Max chars before truncation")] = 50000,
@@ -204,8 +208,7 @@ def read_message(
         return _tool_error("read_message", e)
 
 
-@mcp.tool()
-def pending_results(
+def _pending_results_sync(
     since_token: Annotated[str, Field(description="Opaque token from the previous call; empty on first call")] = "",
     last_seen: Annotated[
         dict[str, str] | None,
@@ -224,8 +227,7 @@ def pending_results(
         return _tool_error("pending_results", e)
 
 
-@mcp.tool()
-def create_session(
+def _create_session_sync(
     title: Annotated[str, Field(description="Title for the new session")] = "",
 ) -> str:
     """Create a new OpenCode session."""
@@ -251,8 +253,7 @@ def create_session(
         return _tool_error("create_session", e)
 
 
-@mcp.tool()
-def interrupt(
+def _interrupt_sync(
     session_id: Annotated[str, Field(description="OpenCode session ID (ses_...)")],
 ) -> str:
     """Stop a running session's agent."""
@@ -270,8 +271,7 @@ def interrupt(
         return _tool_error("interrupt", e)
 
 
-@mcp.tool()
-def send_prompt(
+def _send_prompt_sync(
     session_id: Annotated[str, Field(description="OpenCode session ID (ses_...)")],
     text: Annotated[str, Field(description="Prompt text to send")],
     agent: Annotated[str, Field(description="Agent @-mention, e.g. plan")] = "plan",
@@ -390,3 +390,119 @@ def serve_stdio() -> None:
     load_dotenv(override=False)
     watch.start_watcher()
     mcp.run(transport="stdio")
+
+
+# ------------------------------------------------------- async tool wrappers ---
+# One per tool, ORIGINAL signatures and docstrings (so the JSON schemas are
+# unchanged), delegating the blocking work to a thread. This keeps a long
+# send_prompt wait from starving ping, read_messages, pending_results, etc.
+
+
+@mcp.tool()
+async def ping() -> str:
+    """Probe: proves the connector reaches THIS server. No auth data."""
+    return await anyio.to_thread.run_sync(_ping_sync)
+
+
+@mcp.tool()
+async def list_sessions(
+    limit: Annotated[int, Field(ge=1, le=200, description="Max sessions to return")] = 50,
+) -> str:
+    """List OpenCode sessions, newest first."""
+    return await anyio.to_thread.run_sync(
+        functools.partial(_list_sessions_sync, limit=limit)
+    )
+
+
+@mcp.tool()
+async def read_messages(
+    session_id: Annotated[str, Field(description="OpenCode session ID (ses_...)")],
+    limit: Annotated[int, Field(ge=1, le=200, description="Max messages to return")] = 50,
+) -> str:
+    """Read a session's messages.
+
+    Serves the watcher's snapshot when it is current (verified within the
+    last poll interval); otherwise fetches live. If the live fetch fails
+    with a timeout/connection error and a snapshot exists, the snapshot is
+    served with a fallback note instead of an error.
+    """
+    return await anyio.to_thread.run_sync(
+        functools.partial(_read_messages_sync, session_id=session_id, limit=limit)
+    )
+
+
+@mcp.tool()
+async def read_message(
+    session_id: Annotated[str, Field(description="OpenCode session ID (ses_...)")],
+    message_id: Annotated[str, Field(description="Message ID to fetch in full")],
+    max_chars: Annotated[int, Field(ge=1, le=200000, description="Max chars before truncation")] = 50000,
+) -> str:
+    """Fetch one message in full (any role). Truncates past max_chars with a marker."""
+    return await anyio.to_thread.run_sync(
+        functools.partial(
+            _read_message_sync,
+            session_id=session_id,
+            message_id=message_id,
+            max_chars=max_chars,
+        )
+    )
+
+
+@mcp.tool()
+async def pending_results(
+    since_token: Annotated[str, Field(description="Opaque token from the previous call; empty on first call")] = "",
+    last_seen: Annotated[
+        dict[str, str] | None,
+        Field(description="Optional map of session id to last message id already seen"),
+    ] = None,
+) -> str:
+    """Poll the watcher cache for completions/new messages.
+
+    Answers from memory in well under a second; never blocks on OpenCode.
+    Pass back next_token as since_token on the next call, or confirm
+    receipt per session with last_seen.
+    """
+    return await anyio.to_thread.run_sync(
+        functools.partial(
+            _pending_results_sync, since_token=since_token, last_seen=last_seen
+        )
+    )
+
+
+@mcp.tool()
+async def create_session(
+    title: Annotated[str, Field(description="Title for the new session")] = "",
+) -> str:
+    """Create a new OpenCode session."""
+    return await anyio.to_thread.run_sync(
+        functools.partial(_create_session_sync, title=title)
+    )
+
+
+@mcp.tool()
+async def interrupt(
+    session_id: Annotated[str, Field(description="OpenCode session ID (ses_...)")],
+) -> str:
+    """Stop a running session's agent."""
+    return await anyio.to_thread.run_sync(
+        functools.partial(_interrupt_sync, session_id=session_id)
+    )
+
+
+@mcp.tool()
+async def send_prompt(
+    session_id: Annotated[str, Field(description="OpenCode session ID (ses_...)")],
+    text: Annotated[str, Field(description="Prompt text to send")],
+    agent: Annotated[str, Field(description="Agent @-mention, e.g. plan")] = "plan",
+) -> str:
+    """Send a prompt, wait up to 600s for completion, return final assistant text.
+
+    POST /prompt only queues the message, so this waits via
+    POST /experimental/session/{id}/wait then reads back the reply.
+    On timeout the run keeps going server-side — poll read_messages.
+    """
+    return await anyio.to_thread.run_sync(
+        functools.partial(
+            _send_prompt_sync, session_id=session_id, text=text, agent=agent
+        )
+    )
