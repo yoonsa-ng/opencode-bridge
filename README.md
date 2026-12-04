@@ -24,7 +24,16 @@ token, stdio supported).
   final assistant message text
 - `create_session(title)` → `POST /api/session`
 - `interrupt(session_id)` → `POST /api/session/{id}/interrupt`
+- `pending_results(since_token="", last_seen=null)` → watcher cache only, never blocks
 - `ping` → connector probe
+
+A background watcher (polls every `WATCH_POLL_SECONDS`, default 12s) tracks
+sessions this bridge has touched and caches the latest message summary per
+session. `pending_results` answers from that cache in well under a second:
+pass back `next_token` (or per-session `last_seen` message ids) and poll
+cheaply — `(nothing new)` is the tiny steady-state reply. `read_messages`
+serves a fresh snapshot from the cache and falls back to a live fetch (or a
+stale snapshot with a note when the live fetch times out mid-run).
 
 OpenCode auth is HTTP Basic (`opencode` + `OPENCODE_SERVICE_PASSWORD`) against
 `OPENCODE_BASE_URL`. Missing env vars fail loudly at startup. That is intended.

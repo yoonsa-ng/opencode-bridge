@@ -1,6 +1,7 @@
-"""opencode-bridge MCP server: five OpenCode tools + HTTP/stdio transports.
+"""opencode-bridge MCP server: OpenCode tools + watcher cache + HTTP/stdio transports.
 
-Tools: list_sessions, read_messages, send_prompt, create_session, interrupt.
+Tools: list_sessions, read_messages, read_message, send_prompt,
+create_session, interrupt, pending_results.
 Plus `ping` (connector probe).
 
 Transports:
@@ -20,12 +21,13 @@ import logging
 import os
 from typing import Annotated
 
+import httpx
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from . import config
+from . import config, watch
 from .opencode_client import (
     WAIT_TIMEOUT_SECONDS,
     api_get,
@@ -35,6 +37,7 @@ from .opencode_client import (
     format_messages,
     format_sessions,
     format_single_message,
+    payload_items,
     validate_limit,
     validate_max_chars,
 )
@@ -45,9 +48,11 @@ mcp = FastMCP(
     "opencode-bridge",
     instructions=(
         "Thin bridge to this machine's OpenCode. Tools: list_sessions, "
-        "read_messages, send_prompt, create_session, interrupt. "
+        "read_messages, read_message, send_prompt, create_session, interrupt, "
+        "pending_results. "
         "send_prompt waits up to 600s for completion and returns the final "
-        "assistant text. Failures are loud."
+        "assistant text. pending_results answers from the watcher cache. "
+        "Failures are loud."
     ),
 )
 
@@ -109,6 +114,8 @@ def list_sessions(
         config.get_opencode_base_url()
         config.get_service_password()
         payload = api_get("/api/session", params={"limit": str(limit), "order": "desc"})
+        for s in payload_items(payload):
+            watch.get_cache().track(s.get("id"))
         return format_sessions(payload, limit)
     except Exception as e:  # noqa: BLE001 — must surface raw error
         return _tool_error("list_sessions", e)
@@ -119,13 +126,24 @@ def read_messages(
     session_id: Annotated[str, Field(description="OpenCode session ID (ses_...)")],
     limit: Annotated[int, Field(ge=1, le=200, description="Max messages to return")] = 50,
 ) -> str:
-    """Read a session's messages."""
+    """Read a session's messages.
+
+    Serves the watcher's snapshot when it is current (verified within the
+    last poll interval); otherwise fetches live. If the live fetch fails
+    with a timeout/connection error and a snapshot exists, the snapshot is
+    served with a fallback note instead of an error.
+    """
     try:
         validate_limit(limit)
         if not session_id:
             raise ValueError("session_id is required")
     except ValueError as e:
         return _tool_error("read_messages", e)
+    cache = watch.get_cache()
+    cache.track(session_id)
+    if cache.snapshot_fresh(session_id, watch.get_poll_seconds()):
+        items, age = cache.snapshot_for(session_id)
+        return format_messages({"data": items}, limit) + f"# cache: fresh ({age:.0f}s old)\n"
     try:
         config.get_opencode_base_url()
         config.get_service_password()
@@ -133,9 +151,20 @@ def read_messages(
             f"/api/session/{session_id}/message",
             params={"limit": str(limit), "order": "desc"},
         )
-        return format_messages(payload, limit)
+    except (httpx.TimeoutException, httpx.ConnectError) as e:
+        snap = cache.snapshot_for(session_id)
+        if snap is not None:
+            items, age = snap
+            return (
+                format_messages({"data": items}, limit)
+                + f"# cache: stale fallback ({age:.0f}s old; "
+                + f"live fetch failed: {type(e).__name__})\n"
+            )
+        return _tool_error("read_messages", e)
     except Exception as e:  # noqa: BLE001
         return _tool_error("read_messages", e)
+    cache.store_snapshot(session_id, payload_items(payload))
+    return format_messages(payload, limit)
 
 
 @mcp.tool()
@@ -161,9 +190,9 @@ def read_message(
             f"/api/session/{session_id}/message",
             params={"limit": "200", "order": "desc"},
         )
-        items = payload.get("data", []) if isinstance(payload, dict) else payload
-        if not isinstance(items, list):
-            items = []
+        items = payload_items(payload)
+        watch.get_cache().track(session_id)
+        watch.get_cache().store_snapshot(session_id, items)
         msg = find_message_by_id(items, message_id)
         if msg is None:
             raise ValueError(
@@ -173,6 +202,26 @@ def read_message(
         return format_single_message(msg, session_id, max_chars)
     except Exception as e:  # noqa: BLE001
         return _tool_error("read_message", e)
+
+
+@mcp.tool()
+def pending_results(
+    since_token: Annotated[str, Field(description="Opaque token from the previous call; empty on first call")] = "",
+    last_seen: Annotated[
+        dict[str, str] | None,
+        Field(description="Optional map of session id to last message id already seen"),
+    ] = None,
+) -> str:
+    """Poll the watcher cache for completions/new messages.
+
+    Answers from memory in well under a second; never blocks on OpenCode.
+    Pass back next_token as since_token on the next call, or confirm
+    receipt per session with last_seen.
+    """
+    try:
+        return watch.get_cache().pending(since_token=since_token or "", last_seen=last_seen)
+    except Exception as e:  # noqa: BLE001
+        return _tool_error("pending_results", e)
 
 
 @mcp.tool()
@@ -194,6 +243,8 @@ def create_session(
         if isinstance(data, dict):
             sid = data.get("id", "?")
             stitle = data.get("title", "")
+            if isinstance(sid, str) and sid != "?":
+                watch.get_cache().track(sid)
             return f"# session created\n# id: {sid}\n# title: {stitle}\n"
         return f"# session created\n# payload: {data}\n"
     except Exception as e:  # noqa: BLE001
@@ -240,6 +291,7 @@ def send_prompt(
         config.get_service_password()
     except (ValueError, config.ConfigError) as e:
         return _tool_error("send_prompt", e)
+    watch.get_cache().track(session_id)
     try:
         body: dict = {"text": text}
         # v2 prompt body has no single `agent` field; `agents[]` records
@@ -325,6 +377,7 @@ def serve_http(host: str = "127.0.0.1", port: int = 8000) -> None:
     # Fail fast when OpenCode wiring is absent — loud is correct per spec.
     config.get_opencode_base_url()
     config.get_service_password()
+    watch.start_watcher()
     import uvicorn
 
     app = http_app_with_auth()
@@ -335,4 +388,5 @@ def serve_stdio() -> None:
     from dotenv import load_dotenv
 
     load_dotenv(override=False)
+    watch.start_watcher()
     mcp.run(transport="stdio")

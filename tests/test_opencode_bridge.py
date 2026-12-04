@@ -13,6 +13,7 @@ from opencode_bridge.opencode_client import (
     format_messages,
     format_sessions,
     format_single_message,
+    payload_items,
     validate_limit,
     validate_max_chars,
 )
@@ -125,3 +126,182 @@ def test_validate_max_chars_bounds():
     else:
         raise AssertionError("expected ValueError")
     assert validate_max_chars(50000) == 50000
+
+
+def _watcher_thread(running=()):
+    """One assistant message in a session; running controls the active set."""
+    return [
+        {"info": {"role": "assistant", "id": "msg_1"}, "parts": [{"type": "text", "text": "result body here"}]},
+    ]
+
+
+def _seeded_cache():
+    from opencode_bridge import watch as watch_module
+
+    cache = watch_module.WatcherCache()
+    cache.track("ses_a")
+    cache.update({"ses_a"}, lambda sid: _watcher_thread())
+    return cache
+
+
+def test_watcher_update_and_pending_token_roundtrip():
+    cache = _seeded_cache()
+    out = cache.pending("")
+    assert "ses_a" in out and "msg_1" in out and "running" in out
+    assert "result body here" in out
+    token = [l for l in out.splitlines() if l.startswith("# next_token:")][0].split(":", 1)[1].strip()
+    assert token.startswith("wb1-")
+    out2 = cache.pending(token)
+    assert "(nothing new)" in out2
+    assert f"# next_token: {token}" in out2
+
+
+def test_watcher_completion_bumps_seq():
+    import re
+
+    cache = _seeded_cache()
+    first = cache.pending("")
+    tok = [l for l in first.splitlines() if l.startswith("# next_token:")][0].split(":", 1)[1].strip()
+    # Run finishes: session leaves the active set, same last message.
+    cache.update(set(), lambda sid: _watcher_thread())
+    out = cache.pending(tok)
+    assert "ses_a" in out and "idle" in out
+    new_tok = [l for l in out.splitlines() if l.startswith("# next_token:")][0].split(":", 1)[1].strip()
+    assert new_tok != tok
+    assert re.fullmatch(r"wb1-\d+", new_tok)
+
+
+def test_watcher_last_seen_filter():
+    cache = _seeded_cache()
+    assert "(nothing new)" in cache.pending("", {"ses_a": "msg_1"})
+    out = cache.pending("", {"ses_a": "msg_0"})
+    assert "ses_a" in out
+    # Unknown sessions in last_seen are ignored; untracked-by-caller sessions report.
+    out2 = cache.pending("", {"ses_unknown": "msg_9"})
+    assert "ses_a" in out2
+
+
+def test_watcher_invalid_token_shows_all_with_note():
+    cache = _seeded_cache()
+    out = cache.pending("garbage")
+    assert "ses_a" in out
+    assert "unrecognized since_token" in out
+
+
+def test_watcher_fetch_failure_keeps_snapshot():
+    from opencode_bridge import watch as watch_module
+
+    cache = watch_module.WatcherCache()
+    cache.track("ses_a")
+
+    def boom(sid):
+        raise RuntimeError("net down")
+
+    assert cache.update({"ses_a"}, boom) == 0
+    assert "(nothing new)" in cache.pending("")
+
+
+def test_read_messages_serves_fresh_cache_without_live_call(monkeypatch):
+    import opencode_bridge.server as srv
+    from opencode_bridge import watch as watch_module
+
+    cache = watch_module.WatcherCache()
+    items = [
+        {"info": {"role": "assistant", "id": "msg_1"}, "parts": [{"type": "text", "text": "cached body"}]},
+    ]
+    cache.track("ses_1")
+    cache.store_snapshot("ses_1", items)
+    monkeypatch.setattr(watch_module, "get_cache", lambda: cache)
+
+    def boom(path, params=None):
+        raise AssertionError("live fetch must not happen for a fresh snapshot")
+
+    monkeypatch.setattr(srv, "api_get", boom)
+    out = srv.read_messages("ses_1", 50)
+    assert "cached body" in out
+    assert "# cache: fresh" in out
+
+
+def test_read_messages_falls_back_to_cache_on_timeout(monkeypatch):
+    import httpx
+
+    import opencode_bridge.server as srv
+    from opencode_bridge import watch as watch_module
+
+    cache = watch_module.WatcherCache()
+    items = [
+        {"info": {"role": "assistant", "id": "msg_1"}, "parts": [{"type": "text", "text": "stale body"}]},
+    ]
+    cache.track("ses_1")
+    cache.store_snapshot("ses_1", items)
+    monkeypatch.setattr(watch_module, "get_cache", lambda: cache)
+    # Force the snapshot to count as stale regardless of wall clock.
+    monkeypatch.setattr(watch_module, "get_poll_seconds", lambda: -1)
+    monkeypatch.setenv("OPENCODE_BASE_URL", "https://example.test")
+    monkeypatch.setenv("OPENCODE_SERVICE_PASSWORD", "dummy-pw")
+
+    def timeout(path, params=None):
+        raise httpx.TimeoutException("timed out")
+
+    monkeypatch.setattr(srv, "api_get", timeout)
+    out = srv.read_messages("ses_1", 50)
+    assert "stale body" in out
+    assert "# cache: stale fallback" in out
+
+
+def test_read_messages_auth_error_stays_loud(monkeypatch):
+    import opencode_bridge.server as srv
+    from opencode_bridge import watch as watch_module
+
+    cache = watch_module.WatcherCache()
+    monkeypatch.setattr(watch_module, "get_cache", lambda: cache)
+    monkeypatch.setenv("OPENCODE_BASE_URL", "https://example.test")
+    monkeypatch.setenv("OPENCODE_SERVICE_PASSWORD", "dummy-pw")
+
+    def denied(path, params=None):
+        raise RuntimeError("OpenCode API: unauthorized (401). Check OPENCODE_SERVICE_PASSWORD.")
+
+    monkeypatch.setattr(srv, "api_get", denied)
+    out = srv.read_messages("ses_9", 50)
+    assert "# status: error" in out
+    assert "401" in out
+
+
+def test_read_messages_live_path_stores_snapshot(monkeypatch):
+    import opencode_bridge.server as srv
+    from opencode_bridge import watch as watch_module
+
+    cache = watch_module.WatcherCache()
+    monkeypatch.setattr(watch_module, "get_cache", lambda: cache)
+    monkeypatch.setenv("OPENCODE_BASE_URL", "https://example.test")
+    monkeypatch.setenv("OPENCODE_SERVICE_PASSWORD", "dummy-pw")
+    payload = {
+        "data": [
+            {"info": {"role": "assistant", "id": "msg_7"}, "parts": [{"type": "text", "text": "live body"}]},
+        ],
+        "cursor": {},
+    }
+    monkeypatch.setattr(srv, "api_get", lambda path, params=None: payload)
+    out = srv.read_messages("ses_1", 50)
+    assert "live body" in out
+    assert "# cache:" not in out
+    snap = cache.snapshot_for("ses_1")
+    assert snap is not None and snap[0][0]["info"]["id"] == "msg_7"
+
+
+def test_pending_results_tool_answers_from_cache(monkeypatch):
+    import opencode_bridge.server as srv
+    from opencode_bridge import watch as watch_module
+
+    cache = _seeded_cache()
+    monkeypatch.setattr(watch_module, "get_cache", lambda: cache)
+    out = srv.pending_results("")
+    assert "ses_a" in out and "msg_1" in out and "# next_token:" in out
+    token = [l for l in out.splitlines() if l.startswith("# next_token:")][0].split(":", 1)[1].strip()
+    assert "(nothing new)" in srv.pending_results(token)
+
+
+def test_payload_items_shapes():
+    assert payload_items({"data": [{"a": 1}, "x"]}) == [{"a": 1}]
+    assert payload_items([{"a": 1}]) == [{"a": 1}]
+    assert payload_items({}) == []

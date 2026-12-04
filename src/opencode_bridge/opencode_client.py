@@ -60,6 +60,17 @@ def api_post(path: str, payload: dict, params: dict | None = None, timeout: floa
     return resp.json()
 
 
+def payload_items(payload: dict | list) -> list:
+    """Return the message/session dicts from a list payload ({data: [...]} or bare)."""
+    if isinstance(payload, dict):
+        items = payload.get("data", [])
+    elif isinstance(payload, list):
+        items = payload
+    else:
+        items = []
+    return [m for m in items if isinstance(m, dict)]
+
+
 def validate_limit(limit: int, maximum: int = 200) -> int:
     if not isinstance(limit, int) or isinstance(limit, bool):
         raise ValueError(f"limit must be an integer, got {limit!r}")
