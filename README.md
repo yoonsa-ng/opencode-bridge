@@ -2,7 +2,7 @@
 
 I've basically handed my whole life to Muse. Food, workouts, my 3D printer, the morning news. It runs all of it.
 
-Coding was the last thing left, and I wasn't even doing the coding. I was copying prompts from Muse, pasting them into OpenCode on my PC, then copying the results back. A human clipboard.
+Coding was the last thing left, and I wasn't even doing the coding. I was copying prompts from Muse, pasting them into OpenCode on my PC, then copying the results back. A human USB cable.
 
 So I quit that job too.
 
