@@ -1,12 +1,12 @@
 # opencode-bridge
 
-I delegate basically my entire life to Muse — my food, my workouts, my 3D printer, my morning news.
+I've basically handed my whole life to Muse. Food, workouts, my 3D printer, the morning news. It runs all of it.
 
-Coding was the last holdout. Not because I was writing it myself, but because I was still stuck relaying prompts between Muse (planning it) and OpenCode (building it on my PC), like a human USB cable.
+Coding was the last thing left, and I wasn't even doing the coding. I was copying prompts from Muse, pasting them into OpenCode on my PC, then copying the results back. A human clipboard.
 
-So I fired myself from that job too.
+So I quit that job too.
 
-**opencode-bridge** is a thin MCP bridge that lets Muse drive OpenCode directly — start a session, send a prompt, read the result, interrupt it when it goes sideways. No middleman. I'm lazy, not obsolete by choice — I automated the obsolescence.
+opencode-bridge lets Muse drive OpenCode directly. Start a session, send a prompt, read the result, stop it when it goes sideways. No middleman. I built it because I'm a lazy fuck, and this was the last job I was still doing by hand.
 
 Thin MCP bridge to an OpenCode instance. Follows a standard FastMCP layout
 (bearer-token middleware with constant-time compare, refuses HTTP without a
